@@ -2,7 +2,7 @@
 Metrics Collector
 =================
 
-Collects raw GPU metrics from DCGM Exporter (HTTP) or PyNVML (local).
+Collects raw GPU metrics from DCGM Exporter (HTTP).
 Returns structured RawMetrics dataclass — no efficiency computation here.
 """
 
@@ -10,17 +10,18 @@ import time
 import logging
 import urllib.request
 import urllib.error
+import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict
+from typing import Dict, Tuple
+
+from gpu_specs import GPUSpecDatabase
 
 logger = logging.getLogger(__name__)
 
 
 class DataSource(Enum):
     DCGM_PROFILING = "dcgm_exporter_profiling"
-    DCGM_BASIC = "dcgm_exporter_basic"
-    PYNVML = "pynvml"
     ESTIMATED = "estimated"
 
 
@@ -28,9 +29,7 @@ class DataSource(Enum):
 class ComputeMetrics:
     """Raw compute pipe activity ratios (0.0-1.0)."""
     sm_active: float = 0.0
-    sm_occupancy: float = 0.0
-    pipe_tensor_imma: float = 0.0
-    pipe_tensor_hmma: float = 0.0
+    pipe_tensor_active: float = 0.0
     pipe_fp16: float = 0.0
     pipe_fp32: float = 0.0
     pipe_fp64: float = 0.0
@@ -51,8 +50,6 @@ class HardwareMetrics:
     """Instantaneous hardware telemetry."""
     temperature_c: int = 0
     power_draw_w: float = 0.0
-    pcie_tx_bytes: int = 0
-    pcie_rx_bytes: int = 0
 
 
 @dataclass
@@ -67,62 +64,80 @@ class RawMetrics:
 
 
 class MetricsCollector:
-    """Collects raw GPU metrics. Priority: DCGM profiling > DCGM basic > PyNVML."""
+    """Collects raw GPU metrics. Must use DCGM Profiling Exporter."""
 
-    DCGM_URL = "http://localhost:9400/metrics"
+    import os
+    DCGM_URL = os.getenv("DCGM_EXPORTER_URL", "http://10.105.61.250:9400/metrics")
 
     def __init__(self, gpu_index: int = 0):
         self.gpu_index = gpu_index
         self.gpu_name: str = ""
         self.fb_total_bytes: int = 0
-        self._nvml_handle = None
         self._data_source = DataSource.ESTIMATED
 
     def initialize(self) -> bool:
-        """Initialize NVML handle and detect best data source."""
+        """Detect and verify DCGM Profiling Exporter data source."""
         try:
-            import pynvml
-            pynvml.nvmlInit()
-            self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(self.gpu_index)
-            name_raw = pynvml.nvmlDeviceGetName(self._nvml_handle)
-            self.gpu_name = name_raw.decode('utf-8') if isinstance(name_raw, bytes) else name_raw
-            mem = pynvml.nvmlDeviceGetMemoryInfo(self._nvml_handle)
-            self.fb_total_bytes = mem.total
-            self._detect_data_source()
-            logger.info(f"GPU {self.gpu_index}: {self.gpu_name} | source={self._data_source.value}")
+            metrics, labels = self._fetch_dcgm_with_labels()
+            if not metrics:
+                logger.error(f"Cannot initialize: DCGM Exporter at {self.DCGM_URL} is not responding.")
+                return False
+
+            # Extract GPU name from labels (try modelName first for the actual GPU model)
+            if "modelName" in labels:
+                self.gpu_name = labels["modelName"]
+            elif "model_name" in labels:
+                self.gpu_name = labels["model_name"]
+            elif "device" in labels:
+                self.gpu_name = labels["device"]
+            else:
+                self.gpu_name = "Unknown GPU"
+                logger.warning(f"Could not find 'device' or 'modelName' label in DCGM metrics for GPU {self.gpu_index}.")
+
+            # Set fb_total_bytes from DCGM metrics or fallback to spec database
+            if "DCGM_FI_DEV_FB_USED" in metrics and "DCGM_FI_DEV_FB_FREE" in metrics:
+                self.fb_total_bytes = (int(metrics["DCGM_FI_DEV_FB_USED"]) + int(metrics["DCGM_FI_DEV_FB_FREE"])) * 1024 * 1024
+            else:
+                spec = GPUSpecDatabase.lookup(self.gpu_name)
+                if spec:
+                    self.fb_total_bytes = spec.vram_gb * 1024 * 1024 * 1024
+                else:
+                    self.fb_total_bytes = 0
+
+            # Verify that this is indeed DCGM Profiling Exporter
+            if not any(k.startswith("DCGM_FI_PROF_PIPE_") for k in metrics):
+                logger.error(
+                    f"GPU {self.gpu_index}: DCGM Exporter is running but does not expose profiling metrics. "
+                    "Ensure DCGM Profiling Exporter is active."
+                )
+                return False
+
+            self._data_source = DataSource.DCGM_PROFILING
+            logger.info(f"GPU {self.gpu_index}: {self.gpu_name} | source={self._data_source.value} | VRAM={self.fb_total_bytes / (1024**3):.2f} GB")
             return True
-        except ImportError:
-            logger.error("pynvml not installed. pip install nvidia-ml-py")
-            return False
         except Exception as e:
-            logger.error(f"NVML init failed: {e}")
+            logger.error(f"Initialization failed: {e}")
             return False
 
     @property
     def data_source(self) -> DataSource:
         return self._data_source
 
-    def _detect_data_source(self) -> None:
-        metrics = self._fetch_dcgm()
-        if not metrics:
-            self._data_source = DataSource.PYNVML
-        elif any(k.startswith("DCGM_FI_PROF_PIPE_") for k in metrics):
-            self._data_source = DataSource.DCGM_PROFILING
-        else:
-            self._data_source = DataSource.DCGM_BASIC
-
-    def _fetch_dcgm(self) -> Dict[str, float]:
-        """Scrape DCGM exporter, filtered by gpu_index."""
+    def _fetch_dcgm_with_labels(self) -> Tuple[Dict[str, float], Dict[str, str]]:
+        """Scrape DCGM exporter and return metrics and labels for the configured gpu_index."""
         try:
             with urllib.request.urlopen(
-                urllib.request.Request(self.DCGM_URL), timeout=1.0
+                urllib.request.Request(self.DCGM_URL), timeout=2.0
             ) as resp:
                 content = resp.read().decode('utf-8')
         except Exception:
-            return {}
+            return {}, {}
 
         metrics: Dict[str, float] = {}
+        labels: Dict[str, str] = {}
         gpu_tag = f'gpu="{self.gpu_index}"'
+        label_pattern = re.compile(r'(\w+)="([^"]*)"')
+
         for line in content.splitlines():
             if not line or line[0] == '#' or gpu_tag not in line:
                 continue
@@ -130,30 +145,38 @@ class MetricsCollector:
             if b1 == -1 or b2 == -1 or b2 >= len(line) - 1:
                 continue
             try:
-                metrics[line[:b1]] = float(line[b2 + 1:].split()[0])
+                metric_name = line[:b1]
+                value = float(line[b2 + 1:].split()[0])
+                metrics[metric_name] = value
+
+                # Parse labels from the first matching line
+                if not labels:
+                    label_str = line[b1 + 1:b2]
+                    for match in label_pattern.finditer(label_str):
+                        labels[match.group(1)] = match.group(2)
             except (ValueError, IndexError):
                 pass
+        return metrics, labels
+
+    def _fetch_dcgm(self) -> Dict[str, float]:
+        """Scrape DCGM exporter, filtered by gpu_index."""
+        metrics, _ = self._fetch_dcgm_with_labels()
         return metrics
 
     def collect(self) -> RawMetrics:
-        """Collect a single raw sample from the best available source."""
-        if self._data_source in (DataSource.DCGM_PROFILING, DataSource.DCGM_BASIC):
-            return self._collect_dcgm()
-        return self._collect_pynvml()
+        """Collect a single raw sample from the DCGM Profiling Exporter."""
+        return self._collect_dcgm()
 
     def _collect_dcgm(self) -> RawMetrics:
         data = self._fetch_dcgm()
         if not data:
-            return self._collect_pynvml()
+            raise RuntimeError(f"Failed to fetch metrics from DCGM Exporter at {self.DCGM_URL}")
 
         raw = RawMetrics(timestamp=time.time(), gpu_index=self.gpu_index,
                          data_source=self._data_source)
         c = raw.compute
         c.sm_active = data.get("DCGM_FI_PROF_SM_ACTIVE", 0.0)
-        c.sm_occupancy = data.get("DCGM_FI_PROF_SM_OCCUPANCY", 0.0)
-        c.pipe_tensor_imma = data.get("DCGM_FI_PROF_PIPE_TENSOR_IMMA_ACTIVE", 0.0)
-        c.pipe_tensor_hmma = data.get("DCGM_FI_PROF_PIPE_TENSOR_HMMA_ACTIVE",
-                                      data.get("DCGM_FI_PROF_PIPE_TENSOR_ACTIVE", 0.0))
+        c.pipe_tensor_active = data.get("DCGM_FI_PROF_PIPE_TENSOR_ACTIVE", 0.0)
         c.pipe_fp16 = data.get("DCGM_FI_PROF_PIPE_FP16_ACTIVE", 0.0)
         c.pipe_fp32 = data.get("DCGM_FI_PROF_PIPE_FP32_ACTIVE", 0.0)
         c.pipe_fp64 = data.get("DCGM_FI_PROF_PIPE_FP64_ACTIVE", 0.0)
@@ -165,41 +188,19 @@ class MetricsCollector:
         if m.dram_active == 0.0 and "DCGM_FI_DEV_MEM_COPY_UTIL" in data:
             m.mem_copy_util = data["DCGM_FI_DEV_MEM_COPY_UTIL"] / 100.0
 
-        raw.hardware.pcie_tx_bytes = int(data.get("DCGM_FI_PROF_PCIE_TX_BYTES", 0))
-        raw.hardware.pcie_rx_bytes = int(data.get("DCGM_FI_PROF_PCIE_RX_BYTES", 0))
+        if "DCGM_FI_DEV_FB_USED" in data:
+            m.fb_used_bytes = int(data["DCGM_FI_DEV_FB_USED"]) * 1024 * 1024
+        
+        if "DCGM_FI_DEV_FB_FREE" in data and "DCGM_FI_DEV_FB_USED" in data:
+            m.fb_total_bytes = (int(data["DCGM_FI_DEV_FB_USED"]) + int(data["DCGM_FI_DEV_FB_FREE"])) * 1024 * 1024
+        else:
+            m.fb_total_bytes = self.fb_total_bytes
 
-        self._fill_nvml(raw, data)
+
+
+        if "DCGM_FI_DEV_GPU_TEMP" in data:
+            raw.hardware.temperature_c = int(data["DCGM_FI_DEV_GPU_TEMP"])
+        if "DCGM_FI_DEV_POWER_USAGE" in data:
+            raw.hardware.power_draw_w = float(data["DCGM_FI_DEV_POWER_USAGE"])
+
         return raw
-
-    def _collect_pynvml(self) -> RawMetrics:
-        import pynvml
-        raw = RawMetrics(timestamp=time.time(), gpu_index=self.gpu_index,
-                         data_source=DataSource.PYNVML)
-        try:
-            util = pynvml.nvmlDeviceGetUtilizationRates(self._nvml_handle)
-            raw.compute.gpu_utilization = util.gpu / 100.0
-            raw.memory.mem_copy_util = util.memory / 100.0
-        except Exception as e:
-            logger.error(f"NVML utilization read failed: {e}")
-        self._fill_nvml(raw, {})
-        return raw
-
-    def _fill_nvml(self, raw: RawMetrics, dcgm: Dict[str, float]) -> None:
-        """Fill VRAM, temperature, power from NVML with DCGM fallback."""
-        try:
-            import pynvml
-            mem = pynvml.nvmlDeviceGetMemoryInfo(self._nvml_handle)
-            raw.memory.fb_used_bytes = mem.used
-            raw.memory.fb_total_bytes = mem.total
-            raw.hardware.temperature_c = pynvml.nvmlDeviceGetTemperature(
-                self._nvml_handle, pynvml.NVML_TEMPERATURE_GPU)
-            raw.hardware.power_draw_w = pynvml.nvmlDeviceGetPowerUsage(
-                self._nvml_handle) / 1000.0
-        except Exception:
-            if "DCGM_FI_DEV_FB_USED" in dcgm:
-                raw.memory.fb_used_bytes = int(dcgm["DCGM_FI_DEV_FB_USED"]) * 1024 * 1024
-            raw.memory.fb_total_bytes = raw.memory.fb_total_bytes or self.fb_total_bytes
-            if "DCGM_FI_DEV_GPU_TEMP" in dcgm:
-                raw.hardware.temperature_c = int(dcgm["DCGM_FI_DEV_GPU_TEMP"])
-            if "DCGM_FI_DEV_POWER_USAGE" in dcgm:
-                raw.hardware.power_draw_w = float(dcgm["DCGM_FI_DEV_POWER_USAGE"])

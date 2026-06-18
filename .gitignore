@@ -19,6 +19,4 @@ Thumbs.db
 
 # Logs
 *.log
-
-# Docker (nếu sau này bạn có dùng volume data)
-# data/
+*.jsonl
