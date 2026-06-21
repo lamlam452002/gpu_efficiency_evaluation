@@ -223,7 +223,7 @@ def run_train():
     print("🔥 Bắt đầu Training...")
     train_result = trainer.train()
     throughput = train_result.metrics.get('train_samples_per_second', 0.0)
-    print(f"\n[THROUGHPUT_MARKER] {throughput:.2f}")
+    print(f"\n[THROUGHPUT_MARKER] {throughput:.2f} images/s")
 
     # 6. Lưu mô hình đã fine-tuned
     print(f"🎉 Lưu mô hình hoàn tất tại: {args.output_dir}")
@@ -315,7 +315,7 @@ def run_infer():
     finally:
         elapsed = time.time() - start_time
         if elapsed > 0:
-            print(f"\n[THROUGHPUT_MARKER] {total_images / elapsed:.2f}")
+            print(f"\n[THROUGHPUT_MARKER] {total_images / elapsed:.2f} images/s")
 
 def main():
     if args.mode == "train":

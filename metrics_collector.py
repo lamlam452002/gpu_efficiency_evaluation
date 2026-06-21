@@ -67,7 +67,7 @@ class MetricsCollector:
     """Collects raw GPU metrics. Must use DCGM Profiling Exporter."""
 
     import os
-    DCGM_URL = os.getenv("DCGM_EXPORTER_URL", "http://10.105.61.250:9400/metrics")
+    DCGM_URL = os.getenv("DCGM_EXPORTER_URL", "http://10.110.94.37:9400/metrics")
 
     def __init__(self, gpu_index: int = 0):
         self.gpu_index = gpu_index
